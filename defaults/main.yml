@@ -1,8 +1,66 @@
 ---
 # defaults file for sa-uwsgi
-  role_dir: "{{ role_path }}"
-  option_install_python: false
-  option_install_python3: false
-  python_version: "3.6.4"  # python 3 version
 
-  # uwsgi_pip:  pip3
+  role_dir: "{{ role_path }}"
+
+  # ------------------------------------------------------------------
+  # Python provisioning (§2i, boilerplate migration 2026-12-31).
+  # The legacy role could build a PINNED python from source
+  # (python_version: 3.6.4 — EOL, downloaded from python.org and
+  # ./configure && make install-ed). That path is a documented drop: it
+  # duplicated sa-python3's job and pinned an EOL interpreter. The modern
+  # port provisions the DISTRO python3 toolchain (interpreter + headers +
+  # compiler) needed to compile the uwsgi sdist at install time.
+  # ------------------------------------------------------------------
+  option_install_python3: true
+  # kept for backward-compatible playbooks; the python2 toolchain file
+  # (tasks_python.yml) was removed (python2 is EOL) — true is a no-op.
+  option_install_python: false
+
+  # ------------------------------------------------------------------
+  # uWSGI version policy (§2i). The legacy install path was already pip
+  # (`pip install uwsgi`), so the port stays pip-tracked upstream, now
+  # PINNED and verified: molecule assert checks the installed binary
+  # reports exactly this version. Verified live 2026-12-31 on PyPI:
+  # latest stable is 2.0.31 (2025-10-11); the 2.0.x line is actively
+  # maintained (2.0.29 2025-04-11, 2.0.30 2025-06-03). The sdist is
+  # compiled into a dedicated virtualenv — distros mark their system
+  # python "externally managed" (PEP 668), so a bare root pip install is
+  # refused on ubuntu 24.04+/debian 12+ and the venv is also the isolation
+  # boundary against system pip churn.
+  # ------------------------------------------------------------------
+  uwsgi_version: "2.0.31"
+  uwsgi_venv: /opt/uwsgi
+  uwsgi_bin: "{{ uwsgi_venv }}/bin/uwsgi"
+  # legacy var `uwsgi_pip` (pip/pip3 executable choice) is gone: the
+  # install always uses the venv's own pip (see README drops section).
+
+  # Interpreter that builds and runs uwsgi. EL defaults to python3.11:
+  # rocky 9's unversioned `python3` is 3.6 (EOL), while appstream ships a
+  # modern python3.11 as plain packages. Other families use distro python3
+  # (ubuntu 24.04: 3.12, debian 13: 3.13, alpine 3.19-box: 3.11.x).
+  uwsgi_python: "{{ 'python3.11' if ansible_os_family == 'RedHat' else 'python3' }}"
+  uwsgi_python_packages:
+    # python3-packaging: ansible's pip module imports it under the
+    # CONNECTION interpreter (debian trixie / rocky9 base pythons ship
+    # without it; ubuntu/alpine pull it transitively)
+    Debian: [python3, python3-venv, python3-dev, build-essential, python3-packaging]
+    Ubuntu: [python3, python3-venv, python3-dev, build-essential, python3-packaging]
+    RedHat: [python3.11, python3.11-devel, gcc, make, python3-packaging]
+  # the 3.19-claiming generic box is 3.18-based: linux-headers needed by
+  # the uwsgi build (matches the aports uwsgi package build deps)
+  uwsgi_python_packages_alpine: [python3, py3-pip, gcc, musl-dev, python3-dev, linux-headers, py3-packaging]
+  uwsgi_python_packages_resolved: >-
+    {{ uwsgi_python_packages_alpine if ansible_os_family == 'Alpine'
+       else uwsgi_python_packages[ansible_os_family] | default(['python3']) }}
+
+  # ------------------------------------------------------------------
+  # Layout — legacy paths kept (emperor watches the vassals dir; drop
+  # your .ini files there and the emperor picks them up).
+  # ------------------------------------------------------------------
+  uwsgi_conf_dir: /etc/uwsgi
+  uwsgi_vassals_dir: "{{ uwsgi_conf_dir }}/vassals"
+  uwsgi_apps_available_dir: "{{ uwsgi_conf_dir }}/apps-available"
+  uwsgi_apps_enabled_dir: "{{ uwsgi_conf_dir }}/apps-enabled"
+  uwsgi_log_dir: /var/log/uwsgi
+  uwsgi_service: uwsgi

@@ -1,0 +1,237 @@
+---
+# Verify sa-uwsgi. Beyond presence/layout this runs the GOLD round-trip:
+# deploy a minimal WSGI app as a vassal, GET it over HTTP, assert the body
+# carries a CONTROL-SIDE-COMPUTED sha256 (the hex exists nowhere on the VM —
+# the vassal computes it in python at request time, proving the app server
+# really executes the WSGI callable), then restart the emperor and prove the
+# same content is served again.
+- name: Verify sa-uwsgi installation
+  hosts: all
+  gather_facts: true
+  become: true
+
+  pre_tasks:
+    - name: Verify | Load role defaults for the version pins
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../../defaults/main.yml"
+
+    - name: Verify | Resolve platform layout (mirrors the role's facts)
+      ansible.builtin.set_fact:
+        uwsgi_is_alpine: "{{ ansible_os_family == 'Alpine' }}"
+        uwsgi_is_systemd: "{{ ansible_service_mgr == 'systemd' }}"
+        uwsgi_python_expected: "{{ 'python3.11' if ansible_os_family == 'RedHat' else 'python3' }}"
+
+    - name: Verify | Display expected versions
+      ansible.builtin.debug:
+        msg: "expecting uwsgi {{ uwsgi_version }} built under {{ uwsgi_python_expected }} on {{ ansible_distribution }} {{ ansible_distribution_version }} ({{ ansible_os_family }}, {{ ansible_service_mgr }})"
+
+  tasks:
+    - name: Verify | Installed uwsgi binary reports the pinned version
+      ansible.builtin.command: "{{ uwsgi_venv }}/bin/uwsgi --version"
+      changed_when: false
+      register: uwsgi_version_report
+
+    - name: Verify | Assert uwsgi version matches the pin
+      ansible.builtin.assert:
+        that:
+          - uwsgi_version_report.stdout | trim == uwsgi_version
+        fail_msg: "uwsgi --version = '{{ uwsgi_version_report.stdout | trim }}', expected '{{ uwsgi_version }}'"
+        success_msg: "uwsgi {{ uwsgi_version }} verified ({{ uwsgi_venv }}/bin/uwsgi)"
+
+    - name: Verify | Stat layout paths
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: uwsgi_layout
+      loop:
+        - "{{ uwsgi_conf_dir }}/emperor.ini"
+        - "{{ uwsgi_apps_available_dir }}"
+        - "{{ uwsgi_apps_enabled_dir }}"
+        - "{{ uwsgi_vassals_dir }}"
+
+    - name: Verify | Assert layout exists
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+        fail_msg: "{{ item.item }} is missing"
+        success_msg: "{{ item.item }} exists"
+      loop: "{{ uwsgi_layout.results }}"
+
+    - name: Verify | systemd platforms | service is enabled and active
+      when: uwsgi_is_systemd | bool
+      block:
+        - name: Verify | Collect service facts
+          ansible.builtin.service_facts:
+
+        - name: Verify | Assert uwsgi service enabled
+          ansible.builtin.assert:
+            that:
+              - ansible_facts.services[(uwsgi_service ~ '.service')].status == 'enabled'
+            fail_msg: "{{ uwsgi_service }}.service is not enabled"
+            success_msg: "{{ uwsgi_service }}.service is enabled"
+
+        - name: Verify | Assert uwsgi service active
+          ansible.builtin.assert:
+            that:
+              - ansible_facts.services[(uwsgi_service ~ '.service')].state == 'running'
+            fail_msg: "{{ uwsgi_service }}.service is not running"
+            success_msg: "{{ uwsgi_service }}.service is running"
+
+    - name: Verify | OpenRC platforms | service is started and scheduled
+      when: not (uwsgi_is_systemd | bool)
+      block:
+        - name: Verify | rc-service status
+          ansible.builtin.command: "rc-service {{ uwsgi_service }} status"
+          changed_when: false
+          register: uwsgi_rcstatus
+
+        - name: Verify | Assert openrc service started
+          ansible.builtin.assert:
+            that:
+              - uwsgi_rcstatus.rc == 0
+            fail_msg: "{{ uwsgi_service }} openrc status rc={{ uwsgi_rcstatus.rc }} ({{ uwsgi_rcstatus.stdout }})"
+            success_msg: "{{ uwsgi_service }} openrc service is started"
+
+        - name: Verify | Assert uwsgi scheduled at default runlevel
+          ansible.builtin.command: "rc-update show default"
+          changed_when: false
+          register: uwsgi_rcupdate_show
+
+        - name: Verify | Assert runlevel entry
+          ansible.builtin.assert:
+            that:
+              - uwsgi_rcupdate_show.stdout is contains(uwsgi_service)
+            fail_msg: "{{ uwsgi_service }} not in default runlevel"
+            success_msg: "{{ uwsgi_service }} in default runlevel"
+
+    # ---- GOLD round-trip: vassal deploy -> serve -> restart -> survive ----
+
+    - name: Verify | GOLD | Unique payload for this host
+      ansible.builtin.set_fact:
+        gold_token: "uwsgigold{{ 100000000 | random }}"
+
+    - name: Verify | GOLD | Expected sha256 computed on the CONTROL side
+      # the vassal app computes hashlib.sha256("token|uwsgi-gold") at request
+      # time; this Jinja filter runs the same hashlib on the controller. If
+      # the served body contains this hex, real python executed the request.
+      ansible.builtin.set_fact:
+        gold_expected_sha: "{{ (gold_token ~ '|uwsgi-gold') | hash('sha256') }}"
+
+    - name: Verify | GOLD | Deploy the minimal WSGI app + vassal
+      # molecule-only verification payload (vassal/app deployment is NOT
+      # role functionality — the role ships the emperor + dirs; documented
+      # in the migration report)
+      block:
+        - name: Verify | GOLD | Create the app directory
+          ansible.builtin.file:
+            path: /srv/uwsgi-gold
+            state: directory
+            mode: "0755"
+
+        - name: Verify | GOLD | Write the WSGI callable
+          ansible.builtin.copy:
+            dest: /srv/uwsgi-gold/app.py
+            mode: "0644"
+            content: |
+              import hashlib
+              import sys
+
+              TOKEN = "{{ gold_token }}"
+              SALT = "uwsgi-gold"
+
+
+              def application(environ, start_response):
+                  digest = hashlib.sha256((TOKEN + "|" + SALT).encode()).hexdigest()
+                  body = (
+                      "sa-uwsgi GOLD app. token=%s sha=%s python=%s\n"
+                      % (TOKEN, digest, sys.version.split()[0])
+                  )
+                  start_response("200 OK", [("Content-Type", "text/plain")])
+                  return [body.encode()]
+
+        - name: Verify | GOLD | Register the vassal with the emperor
+          ansible.builtin.copy:
+            dest: "{{ uwsgi_vassals_dir }}/gold.ini"
+            mode: "0644"
+            # the token comment changes every run: the copy always bumps
+            # gold.ini's mtime, and the emperor only reloads a vassal when
+            # the file's mtime/ownership change — otherwise a vassal left
+            # over from an earlier verify would keep serving stale content
+            content: |
+              [uwsgi]
+              # gold-token: {{ gold_token }}
+              wsgi-file = /srv/uwsgi-gold/app.py
+              http-socket = 127.0.0.1:8088
+              master = true
+              processes = 2
+
+        - name: Verify | GOLD | Vassal file must be non-root-owned
+          # emperor-tyrant refuses uid-0-owned vassal files ("invalid
+          # permissions for vassal") — drop-privileges is the point of
+          # tyrant mode; run the gold app as nobody
+          ansible.builtin.file:
+            path: "{{ uwsgi_vassals_dir }}/gold.ini"
+            owner: nobody
+            group: "{{ 'nogroup' if ansible_os_family in ['Debian', 'Alpine'] else 'nobody' }}"
+            mode: "0640"
+
+    - name: Verify | GOLD | GET the served app (emperor scans the vassal in)
+      # the sha must come back computed: a static file could never contain it
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8088/
+        status_code: 200
+        return_content: true
+      register: gold_get
+      retries: 12
+      delay: 5
+      until:
+        - gold_get.status == 200
+        - gold_token in (gold_get.content | default(''))
+
+    - name: Verify | GOLD | Assert the served content matches the control-side payload
+      ansible.builtin.assert:
+        that:
+          - gold_get.content is contains('token=' ~ gold_token)
+          - gold_get.content is contains('sha=' ~ gold_expected_sha)
+          - gold_get.content is contains('python=3.')
+        fail_msg: "gold app content mismatch: {{ gold_get.content | default(gold_get.status) }}"
+        success_msg: "gold app served: token {{ gold_token }}, sha {{ gold_expected_sha }} computed in-app, {{ gold_get.content | regex_search('python=[0-9.]+') }}"
+
+    - name: Verify | Restart the emperor (survival check)
+      ansible.builtin.systemd:
+        name: "{{ uwsgi_service }}"
+        state: restarted
+      when: uwsgi_is_systemd | bool
+
+    - name: Verify | Restart the emperor via OpenRC (survival check)
+      ansible.builtin.command: "rc-service {{ uwsgi_service }} restart"
+      changed_when: true
+      when: not (uwsgi_is_systemd | bool)
+
+    - name: Verify | GOLD | Re-GET after restart (same content served)
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8088/
+        status_code: 200
+        return_content: true
+      register: gold_get_after
+      retries: 12
+      delay: 5
+      until:
+        - gold_get_after.status == 200
+        - gold_token in (gold_get_after.content | default(''))
+
+    - name: Verify | GOLD | Assert content survived the restart
+      ansible.builtin.assert:
+        that:
+          - gold_get_after.content is contains('token=' ~ gold_token)
+          - gold_get_after.content is contains('sha=' ~ gold_expected_sha)
+        fail_msg: "content changed across restart: {{ gold_get_after.content | default(gold_get_after.status) }}"
+        success_msg: "content survived the service restart (token + computed sha intact)"
+
+    - name: Verify | GOLD | Clean the vassal payload
+      # keep the shipped layout pristine after the round-trip
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ uwsgi_vassals_dir }}/gold.ini"
+        - /srv/uwsgi-gold
