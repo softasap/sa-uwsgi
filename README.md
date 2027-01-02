@@ -105,6 +105,12 @@ Documented drops (2026-12-31 boilerplate migration)
 
 see box-example for deployment demo
 
+## Migration notes
+
+### From 1.4.0
+
+- `option_install_python` — still accepted but has no effect. It gated the Python 2 toolchain (EOL); use `option_install_python3` instead.
+
 Copyright and license
 ---------------------
 
