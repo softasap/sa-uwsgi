@@ -1,14 +1,16 @@
 ---
 # tasks file for sa-uwsgi
 
-  - include_tasks: __detect_init_system.yml
+  - name: Detect the init system (upstart_system fact kept for legacy compat)
+    ansible.builtin.include_tasks: __detect_init_system.yml
     when: upstart_system is not defined
 
-  - include_tasks: tasks_python.yml
-    when: option_install_python
+  # The legacy tasks_python.yml (python2 toolchain: python-pip, virtualenv,
+  # virtualenvwrapper, alpine glibc bootstrap) is a documented drop —
+  # python2 is EOL. option_install_python stays as a compat no-op.
+  - name: Provision the distro python3 toolchain (uwsgi build deps)
+    ansible.builtin.include_tasks: tasks_python3.yml
+    when: option_install_python3 | bool
 
-  - include_tasks: tasks_python3.yml
-    when: option_install_python3
-
-
-  - include_tasks: tasks_uwsgi.yml
+  - name: Install and wire uWSGI
+    ansible.builtin.include_tasks: tasks_uwsgi.yml

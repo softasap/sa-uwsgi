@@ -1,0 +1,5 @@
+---
+roles:
+  - name: softasap.sa-uwsgi
+    src: https://github.com/softasap/sa-uwsgi.git
+    version: master

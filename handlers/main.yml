@@ -1,2 +1,6 @@
 ---
 # handlers file for sa-uwsgi
+- name: UWSGI | reload systemd units
+  ansible.builtin.systemd:
+    daemon_reload: true
+  become: true

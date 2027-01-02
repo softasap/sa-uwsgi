@@ -1,94 +1,43 @@
---- #1.6.0
-  - name: Python3 | Check is installed
-    command: "python3 --version"
-    register: py3_installed
-    ignore_errors: true
-    failed_when: "'Python {{ python_version }}' not in py3_installed.stdout"
-    changed_when: False
-    tags:
-      - python3
+---
+# Distro-tracked python3 toolchain — §2i upgrade of the legacy
+# tasks_python3.yml, which downloaded Python-{{ python_version }}.tgz
+# (pinned 3.6.4, EOL) from python.org and ran ./configure && make &&
+# make install (Ubuntu/Debian only; EL got a dead yum variant). The
+# modern role provisions the distro interpreter + build toolchain and
+# lets the uwsgi sdist compile against it — no EOL source builds.
+- name: Python3 | Align apk repos with the installed alpine release
+  # the generic/alpine319 box is 3.18-based while claiming 3.19: it pins
+  # stale v3.18 mirror URLs. Align with the INSTALLED release before
+  # installing — no-op on honest boxes, un-breaks every later apk install
+  # (sa-solr lesson).
+  ansible.builtin.replace:
+    path: /etc/apk/repositories
+    regexp: '/alpine/v([0-9.]+)/'
+    replace: '/alpine/v{{ ansible_distribution_version.split(".")[0:2] | join(".") }}/'
+  register: uwsgi_apk_repos
+  when: ansible_os_family == 'Alpine'
+  become: true
+  tags:
+    - python3
 
-  - name: Python3 | install dependencies
-    apt:
-      pkg:
-        - make
-        - build-essential
-        - libffi-dev
-        - zlib1g-dev
-        - libreadline-gplv2-dev
-        - libncursesw5-dev
-        - libssl-dev
-        - libsqlite3-dev
-        - tk-dev
-        - libgdbm-dev
-        - libc6-dev
-        - libbz2-dev
-      state: present
-    retries: 3
-    register: result
-    until: result is not failed
-    when: py3_installed  is failed and ansible_distribution in ["Ubuntu"]
-    become: yes
-    tags:
-      - python3
+- name: Python3 | Refresh apk index after repo alignment
+  community.general.apk:
+    update_cache: true
+  when:
+    - ansible_os_family == 'Alpine'
+    - uwsgi_apk_repos.changed
+  become: true
+  tags:
+    - python3
 
-  - name: Python3 | install dependencies
-    apt:
-      pkg:
-        - "gcc"
-        - "glibc"
-        - "glibc-common"
-        - "gd"
-        - "gd-devel"
-        - "zlib-devel"
-      state: present
-    retries: 3
-    register: result
-    until: result is not failed
-    become: yes
-    when: py3_installed  is failed and ansible_distribution in ["Redhat", "CentOS"]
-    tags:
-      - python3
-
-  - name: Python3 | Download distribution
-    get_url:
-      url: "https://www.python.org/ftp/python/{{ python_version }}/Python-{{ python_version }}.tgz"
-      dest: /tmp/Python-{{ python_version }}.tgz
-    when: py3_installed  is failed
-    tags:
-      - python3
-
-  - name: Python3 | Unpack distribution
-    unarchive:
-      src: /tmp/Python-{{ python_version }}.tgz
-      dest: /tmp
-      remote_src: yes
-    when: py3_installed  is failed
-    tags:
-      - python3
-
-  - name: Python3 | Configure for install
-    command: "./configure"
-    args:
-      chdir: "/tmp/Python-{{ python_version }}"
-    when: py3_installed  is failed
-    tags:
-      - python3
-
-  - name: Python3 | make
-    command: "make"
-    args:
-      chdir: "/tmp/Python-{{ python_version }}"
-    when: py3_installed  is failed
-    become: yes
-    tags:
-      - python3
-
-  - name: Python3 | make install
-    command: "make install"
-    args:
-      chdir: "/tmp/Python-{{ python_version }}"
-    when: py3_installed  is failed
-    become: yes
-    tags:
-      - python3
+- name: Python3 | Install the distro interpreter and the uwsgi build toolchain
+  ansible.builtin.package:
+    name: "{{ uwsgi_python_packages_resolved }}"
+    state: present
+  become: true
+  retries: 3
+  delay: 10
+  register: uwsgi_py3_install
+  until: uwsgi_py3_install is not failed
+  tags:
+    - python3

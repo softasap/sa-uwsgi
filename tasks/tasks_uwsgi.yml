@@ -1,74 +1,103 @@
 ---
+# uWSGI application server: pinned upstream sdist compiled into a dedicated
+# virtualenv, emperor mode, systemd unit (OpenRC on Alpine).
+# Upgrades vs legacy: apt-only python-dev dependency → family-portable
+# toolchain (see defaults); `/usr/local/bin/uwsgi` pip install → venv-pinned
+# sdist; upstart/supervisord flavors dropped (documented); the duplicated
+# systemd "start service" task (it appeared twice in the legacy file) is a
+# single task now.
+- name: UWSGI | Create configuration directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  with_items:
+    - "{{ uwsgi_conf_dir }}"
+    - "{{ uwsgi_apps_available_dir }}"
+    - "{{ uwsgi_apps_enabled_dir }}"
+    - "{{ uwsgi_vassals_dir }}"
+  become: true
+  tags:
+    - uwsgi
 
-  - name: UWSGI | Install dependencies
-    apt:
-      pkg:
-        - "python-dev"
-      state: present
-    become: yes
-    tags:
-      - uwsgi
+- name: UWSGI | Create the log directory (openrc unit logs land here)
+  ansible.builtin.file:
+    path: "{{ uwsgi_log_dir }}"
+    state: directory
+    mode: "0755"
+  when: ansible_os_family == 'Alpine'
+  become: true
+  tags:
+    - uwsgi
 
-  - name: UWSGI | pip install UWSGI
-    pip: name=uwsgi executable="{{ uwsgi_pip | default(omit) }}"
-    become: yes
-    tags:
-      - uwsgi
+- name: UWSGI | Create the isolated virtualenv for the uwsgi install
+  ansible.builtin.command: "{{ uwsgi_python }} -m venv {{ uwsgi_venv }}"
+  args:
+    creates: "{{ uwsgi_venv }}/bin/activate"
+  become: true
+  tags:
+    - uwsgi
 
-  - name: UWSGI | Create configuration directories
-    file: path="{{ item }}" state=directory
-    with_items:
-      - "/etc/uwsgi/apps-available"
-      - "/etc/uwsgi/apps-enabled"
-      - "/etc/uwsgi/vassals"
-    become: yes
-    tags:
-      - uwsgi
+- name: UWSGI | pip install uWSGI (pinned upstream sdist)
+  ansible.builtin.pip:
+    name: "uwsgi=={{ uwsgi_version }}"
+    executable: "{{ uwsgi_venv }}/bin/pip"
+  become: true
+  retries: 3
+  delay: 10
+  register: uwsgi_pip_result
+  until: uwsgi_pip_result is not failed
+  tags:
+    - uwsgi
 
-  - name: UWSGI | template emperor.ini
-    template: src="{{ role_dir }}/templates/emperor.ini.j2" dest="/etc/uwsgi/emperor.ini"
-    become: yes
-    tags:
-      - uwsgi
+- name: UWSGI | template emperor.ini
+  ansible.builtin.template:
+    src: emperor.ini.j2
+    dest: "{{ uwsgi_conf_dir }}/emperor.ini"
+    mode: "0644"
+  become: true
+  tags:
+    - uwsgi
 
-  - name: UWSGI | upstart via supervisord
-    template: src="{{ role_dir }}/templates/uwsgi_supervisord.conf.j2" dest="/etc/supervisor/conf.d/uwsgi.conf"
-    when: upstart_system == 'supervisord'
-    become: yes
-    tags:
-      - uwsgi
+- name: UWSGI | systemd unit
+  ansible.builtin.template:
+    src: uwsgi_systemd.service.j2
+    dest: /etc/systemd/system/uwsgi.service
+    mode: "0644"
+  when: upstart_system == 'systemd'
+  become: true
+  notify: UWSGI | reload systemd units
+  tags:
+    - uwsgi
 
-  - name: UWSGI | upstart via supervisord - start service
-    service: name="supervisor" enabled="yes" state="restarted"
-    when: (docker_test is not defined) and (upstart_system == 'supervisord')
-    become: yes
-    tags:
-      - uwsgi
+- name: UWSGI | openrc unit (alpine)
+  ansible.builtin.template:
+    src: uwsgi.initd.openrc.j2
+    dest: /etc/init.d/{{ uwsgi_service }}
+    mode: "0755"
+  when: upstart_system == 'openrc'
+  become: true
+  tags:
+    - uwsgi
 
-  - name: UWSGI | upstart via systemd
-    template: src="{{ role_dir }}/templates/uwsgi_systemd.service.j2" dest="/etc/systemd/system/uwsgi.service"
-    when: upstart_system == 'systemd'
-    become: yes
-    tags:
-      - uwsgi
+- name: UWSGI | start service (systemd)
+  ansible.builtin.systemd:
+    name: "{{ uwsgi_service }}"
+    enabled: true
+    state: started
+  when: upstart_system == 'systemd'
+  become: true
+  tags:
+    - uwsgi
 
-  - name: UWSGI | upstart via systemd - start service
-    service: name="uwsgi" enabled="yes" state="started"
-    when: (docker_test is not defined) and (upstart_system == 'systemd')
-    become: yes
-    tags:
-      - uwsgi
-
-  - name: UWSGI | upstart via upstart - template service
-    template: src="{{ role_dir }}/templates/uwsgi_upstart.conf.j2" dest="/etc/init/uwsgi.conf"
-    when: (docker_test is not defined) and (upstart_system == 'upstart')
-    become: yes
-    tags:
-      - uwsgi
-
-  - name: UWSGI | upstart via systemd - start service
-    service: name="uwsgi" enabled="yes" state="started"
-    when: (docker_test is not defined) and (upstart_system == 'systemd')
-    become: yes
-    tags:
-      - uwsgi
+- name: UWSGI | start service (openrc)
+  # enabled: true lets the openrc provider schedule rc-update idempotently
+  # (a raw `rc-update add` exits 0 even when already scheduled)
+  ansible.builtin.service:
+    name: "{{ uwsgi_service }}"
+    enabled: true
+    state: started
+  when: upstart_system == 'openrc'
+  become: true
+  tags:
+    - uwsgi

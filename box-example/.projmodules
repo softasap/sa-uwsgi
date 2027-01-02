@@ -1,3 +1,0 @@
-[submodule "roles/sa-uwsgi"]
-        path = roles/sa-uwsgi
-        url = https://github.com/softasap/sa-uwsgi.git

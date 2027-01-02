@@ -1,0 +1,18 @@
+#!/sbin/openrc-run
+# uWSGI emperor OpenRC unit (modern port; the legacy role shipped only
+# upstart/systemd/supervisord wiring). supervise-daemon keeps the emperor
+# alive and respawns it on crash.
+
+name="uWSGI Emperor"
+description="uWSGI application server emperor (vassals: {{ uwsgi_vassals_dir }})"
+supervisor=supervise-daemon
+command="{{ uwsgi_bin }}"
+command_args="--ini {{ uwsgi_conf_dir }}/emperor.ini"
+output_log="{{ uwsgi_log_dir }}/emperor.log"
+error_log="{{ uwsgi_log_dir }}/emperor.error.log"
+
+depend() {
+    need localmount
+    use logger
+    after bootmisc
+}
